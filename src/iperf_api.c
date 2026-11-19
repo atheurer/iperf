@@ -2367,11 +2367,13 @@ iperf_send_mt(struct iperf_stream *sp)
         if (test->settings->blocks != 0 && test->blocks_sent >= test->settings->blocks)
             return 0;
 
-        /* rate == 0 is all-out.  A worker that has latched spin_unthrottled
-         * has measured that it cannot reach its requested share, so it also
-         * runs all-out rather than hard-capping below the target.
+        /* rate == 0 is all-out (explicit -b 0).  A nonzero rate is always
+         * paced: if the host cannot sustain the requested share the pacer
+         * simply never has to wait, so the offered load falls out as the
+         * achievable rate.  It must never latch to unthrottled, because that
+         * turns a transient hiccup into a permanent overshoot.
          */
-        if (rate > 0 && !sp->spin_unthrottled) {
+        if (rate > 0) {
             uint64_t now_ns;
 
             if (sp->spin_next_ns == 0 || sp->spin_window_target == 0) {
@@ -2396,16 +2398,18 @@ iperf_send_mt(struct iperf_stream *sp)
                             return 0;
                         now_ns = iperf_spin_now_ns();
                     }
-                    sp->spin_late = 0;
                 } else if (now_ns - sp->spin_next_ns > FANOUT_LATE_NS) {
                     /* A whole window behind: either this host cannot sustain
                      * the requested share or the thread was descheduled for a
-                     * long time.  Latch all-out instead of hard-capping, so a
-                     * target above the hardware ceiling still produces the
-                     * maximum achievable load (and shows up as loss).
+                     * long time.  Resync the schedule to now and keep pacing at
+                     * the requested rate.  Do not accumulate the debt (that
+                     * would emit a catch-up burst) and do not latch all-out
+                     * (that would overshoot the target forever after one
+                     * hiccup).  spin_late counts resyncs so an unreachable
+                     * target stays visible instead of silently becoming an
+                     * unpaced blast.
                      */
-                    if (++sp->spin_late >= 2)
-                        sp->spin_unthrottled = 1;
+                    ++sp->spin_late;
                     sp->spin_next_ns = now_ns;
                 } else {
                     /* Small overshoot: keep the schedule and let the next
@@ -2578,7 +2582,6 @@ iperf_init_test(struct iperf_test *test)
             sp->spin_window_bytes = 0;
             sp->spin_window_target = 0;
             sp->spin_late = 0;
-            sp->spin_unthrottled = 0;
             if (sp->fanout_rate > 0) {
                 uint64_t period_ns =
                     (uint64_t) test->settings->blksize * 8 * SEC_TO_NS / (uint64_t) sp->fanout_rate;

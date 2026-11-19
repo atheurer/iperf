@@ -270,8 +270,7 @@ struct iperf_stream
     int       spin_state;		/* pacer: whether spin pacing is active for this worker */
     uint64_t  spin_window_bytes;	/* pacer: bytes sent in the current pacing window */
     uint64_t  spin_window_target;	/* pacer: bytes that make up one pacing window */
-    int       spin_late;		/* pacer: consecutive windows we could not keep up */
-    int       spin_unthrottled;	/* pacer: latched all-out, target above ceiling */
+    int       spin_late;		/* pacer: windows that overran and had to be resynced */
 
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;
