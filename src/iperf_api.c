@@ -4074,7 +4074,9 @@ iperf_reset_test(struct iperf_test *test)
     test->omit = OMIT;
     test->duration = DURATION;
     test->server_affinity = -1;
-    test->rx_affinity = -1;
+    /* rx_affinity comes from the command line (--rx-affinity) and must
+       survive across tests, otherwise only the first test after server
+       start is pinned.  Leave it untouched here. */
 #if defined(HAVE_CPUSET_SETAFFINITY)
     CPU_ZERO(&test->cpumask);
 #endif /* HAVE_CPUSET_SETAFFINITY */

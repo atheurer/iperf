@@ -151,10 +151,15 @@ iperf_server_rx_fanout_run(void *arg)
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 
     /* Pin the single receiver thread (e.g. onto the same CPU as the NIC IRQ). */
-    if (test->rx_affinity != -1 && iperf_setaffinity(test, test->rx_affinity) == 0) {
-        if (test->debug) {
-            printf("RX fan-in thread pinned to CPU %d\n", test->rx_affinity);
-            fflush(stdout);
+    if (test->rx_affinity != -1) {
+        if (iperf_setaffinity(test, test->rx_affinity) == 0) {
+            if (iperf_get_verbose(test)) {
+                printf("RX fan-in thread pinned to CPU %d\n", test->rx_affinity);
+                fflush(stdout);
+            }
+        } else {
+            iperf_err(test, "unable to pin RX fan-in thread to CPU %d: %s",
+                      test->rx_affinity, iperf_strerror(i_errno));
         }
     }
 
