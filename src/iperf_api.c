@@ -924,7 +924,19 @@ void
 iperf_on_test_start(struct iperf_test *test)
 {
     if (test->json_output) {
-	cJSON_AddItemToObject(test->json_start, "test_start", iperf_json_printf("protocol: %s  num_streams: %d  blksize: %d  omit: %d  duration: %d  bytes: %d  blocks: %d  reverse: %d  tos: %d  target_bitrate: %d bidir: %d fqrate: %d interval: %f  gso: %d  gro: %d", test->protocol->name, (int64_t) test->num_streams, (int64_t) test->settings->blksize, (int64_t) test->omit, (int64_t) test->duration, (int64_t) test->settings->bytes, (int64_t) test->settings->blocks, test->reverse?(int64_t)1:(int64_t)0, (int64_t) test->settings->tos, (int64_t) test->settings->rate, (int64_t) test->bidirectional, (uint64_t) test->settings->fqrate, test->stats_interval, (uint64_t) test->settings->gso, (uint64_t) test->settings->gro));
+	{
+	    cJSON *ts = iperf_json_printf("protocol: %s  num_streams: %d  blksize: %d  omit: %d  duration: %d  bytes: %d  blocks: %d  reverse: %d  tos: %d  target_bitrate: %d bidir: %d fqrate: %d interval: %f  gso: %d  gro: %d udp_fanout: %d", test->protocol->name, (int64_t) test->num_streams, (int64_t) test->settings->blksize, (int64_t) test->omit, (int64_t) test->duration, (int64_t) test->settings->bytes, (int64_t) test->settings->blocks, test->reverse?(int64_t)1:(int64_t)0, (int64_t) test->settings->tos, (int64_t) test->settings->rate, (int64_t) test->bidirectional, (uint64_t) test->settings->fqrate, test->stats_interval, (uint64_t) test->settings->gso, (uint64_t) test->settings->gro, (int64_t) test->udp_fanout);
+	    if (ts != NULL && test->fanout_affinity_count > 0) {
+	        char cpubuf[MAX_STREAMS * 12];
+	        int i, off = 0;
+	        cpubuf[0] = '\0';
+	        for (i = 0; i < test->fanout_affinity_count; i++)
+	            off += snprintf(cpubuf + off, sizeof(cpubuf) - off, "%s%d",
+	                            i ? "," : "", test->fanout_affinities[i]);
+	        cJSON_AddItemToObject(ts, "fanout_affinity", cJSON_CreateString(cpubuf));
+	    }
+	    cJSON_AddItemToObject(test->json_start, "test_start", ts);
+	}
     } else {
 	if (test->verbose) {
 	    if (test->settings->bytes)
@@ -1192,6 +1204,11 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"mptcp", no_argument, NULL, 'm'},
 #endif
         {"gsro", no_argument, NULL, OPT_GSRO},
+        {"gso", no_argument, NULL, OPT_GSO},
+        {"gro", no_argument, NULL, OPT_GRO},
+        {"udp-fanout", required_argument, NULL, OPT_UDP_FANOUT},
+        {"fanout-affinity", required_argument, NULL, OPT_FANOUT_AFFINITY},
+        {"rx-affinity", required_argument, NULL, OPT_RX_AFFINITY},
         {"debug", optional_argument, NULL, 'd'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
@@ -1216,6 +1233,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     blksize = 0;
     server_flag = client_flag = rate_flag = duration_flag = rcv_timeout_flag = snd_timeout_flag =0;
     int gsro_flag = 0;
+    int gso_flag = 0, gro_flag = 0;
 #if defined(HAVE_SSL)
     char *client_username = NULL, *client_rsa_public_key = NULL, *server_rsa_private_key = NULL;
     FILE *ptr_file;
@@ -1803,8 +1821,71 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 		/* Enable GSO/GRO which is disabled by default */
 		/* Flag is available regardless of local support to allow client to request server to use it */
 		gsro_flag = 1;
+		gso_flag = 1;
+		gro_flag = 1;
 		test->settings->gso = 1;
 		test->settings->gro = 1;
+                break;
+            case OPT_GSO:
+		/* Enable UDP segmentation offload on the client only */
+		gso_flag = 1;
+		test->settings->gso = 1;
+                break;
+            case OPT_GRO:
+		/* Enable UDP GRO request (server side) only */
+		gro_flag = 1;
+		test->settings->gro = 1;
+                break;
+            case OPT_UDP_FANOUT:
+		test->udp_fanout = atoi(optarg);
+		if (test->udp_fanout < 1 || test->udp_fanout > MAX_STREAMS) {
+		    i_errno = IENUMSTREAMS;
+		    return -1;
+		}
+		client_flag = 1;
+                break;
+            case OPT_FANOUT_AFFINITY:
+		{
+		    char *cp = strdup(optarg), *tok, *saveptr = NULL;
+		    int cnt = 0;
+		    test->fanout_affinities = calloc(MAX_STREAMS, sizeof(int));
+		    if (!cp || !test->fanout_affinities) {
+			free(cp);
+			i_errno = IECREATESTREAM;
+			return -1;
+		    }
+		    for (tok = strtok_r(cp, ",", &saveptr); tok && cnt < MAX_STREAMS;
+			 tok = strtok_r(NULL, ",", &saveptr)) {
+			char *endp = NULL;
+			long cpu;
+			cpu = strtol(tok, &endp, 10);
+			if (endp == tok || (endp && *endp != '\0') || cpu < 0 || cpu > 65535) {
+			    iperf_err(test, "invalid CPU number in --fanout-affinity: '%s'", tok);
+			    i_errno = IECREATESTREAM;
+			    free(cp);
+			    free(test->fanout_affinities);
+			    test->fanout_affinities = NULL;
+			    return -1;
+			}
+			test->fanout_affinities[cnt++] = (int) cpu;
+		    }
+		    test->fanout_affinity_count = cnt;
+		    free(cp);
+		}
+		client_flag = 1;
+                break;
+            case OPT_RX_AFFINITY:
+		{
+		    char *endp = NULL;
+		    long cpu = strtol(optarg, &endp, 10);
+		    if (endp == optarg || (endp && *endp != '\0') || cpu < 0 || cpu > 65535) {
+			iperf_err(test, "invalid CPU number in --rx-affinity: '%s'", optarg);
+			i_errno = IECREATESTREAM;
+			return -1;
+		    }
+		    test->rx_affinity = (int) cpu;
+		}
+		server_flag = 1;
                 break;
 	    case 'h':
 		usage_long(stdout);
@@ -1825,19 +1906,24 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         i_errno = IECLIENTONLY;
         return -1;
     }
-    if (test->role == 's' && gsro_flag) {
+    if (test->role == 's' && (gsro_flag || gso_flag)) {
+        i_errno = IECLIENTONLY;
+        return -1;
+    }
+    if (test->role == 's' && (test->udp_fanout > 0 || test->fanout_affinity_count > 0)) {
         i_errno = IECLIENTONLY;
         return -1;
     }
 
     /* Show platform support warnings only after confirming we're in client mode */
-    if (gsro_flag) {
-#if !defined(HAVE_UDP_SEGMENT) && !defined(HAVE_UDP_GRO)
-        warning("--gsro requested but UDP GSO/GRO not supported on this client; will only be enabled on server if supported");
-#elif !defined(HAVE_UDP_SEGMENT)
-        warning("--gsro requested but UDP GSO not supported on this client; will be enabled on server if supported");
-#elif !defined(HAVE_UDP_GRO)
-        warning("--gsro requested but UDP GRO not supported on this client; will be enabled on server if supported");
+    if (gso_flag) {
+#if !defined(HAVE_UDP_SEGMENT)
+        warning("UDP GSO requested but not supported on this client; will only be used if the server supports it");
+#endif
+    }
+    if (gro_flag) {
+#if !defined(HAVE_UDP_GRO)
+        warning("UDP GRO requested but not supported on this client; will only be used if the server supports it");
 #endif
     }
 
@@ -1969,6 +2055,33 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 
     if (!rate_flag)
 	test->settings->rate = test->protocol->id == Pudp ? UDP_RATE : 0;
+
+    /* ---- UDP fan-out (asymmetric multi-client -> one server) ----
+     * N sender workers on the client, all aimed at a single server/control
+     * connection.  settings->rate stays the *aggregate* target; the split
+     * into per-worker shares happens in iperf_create_streams(). */
+    if (test->udp_fanout > 0) {
+	if (test->protocol->id != Pudp) {
+	    i_errno = IEPROTOCOL;
+	    return -1;
+	}
+	if (test->num_streams > 1) {
+	    /* -P and --udp-fanout are mutually exclusive */
+	    i_errno = IENUMSTREAMS;
+	    return -1;
+	}
+	if (test->reverse || test->bidirectional) {
+	    i_errno = IEPROTOCOL;
+	    return -1;
+	}
+	if (test->fanout_affinity_count > 0 &&
+	    test->fanout_affinity_count != test->udp_fanout) {
+	    i_errno = IENUMSTREAMS;
+	    return -1;
+	}
+	/* The mode owning everything: N sender workers, one control connection */
+	test->num_streams = test->udp_fanout;
+    }
 
     /* if no bytes or blocks specified, nor a duration_flag, and we have -F,
     ** get the file-size as the bytes count to be transferred
@@ -2189,6 +2302,36 @@ iperf_check_total_rate(struct iperf_test *test, iperf_size_t last_interval_bytes
     }
 }
 
+/* UDP fan-out pacer tuning.
+ *
+ * The worker clock is read once per window of at most FANOUT_WINDOW_PKTS
+ * datagrams (and at most ~FANOUT_WINDOW_NS of wire time) instead of once per
+ * datagram: a clock_gettime() vDSO call costs ~22ns, which is 4-5% of a CPU at
+ * ~900k datagrams/second and was enough to keep the offered rate below the
+ * target.  The schedule is advanced by the bytes actually queued, so GSO
+ * batches and short writes do not drift the average rate.
+ */
+#define FANOUT_WINDOW_PKTS	16
+#define FANOUT_WINDOW_NS	200000ULL	/* 200us */
+#define FANOUT_LATE_NS		2000000ULL	/* 2ms */
+
+/* Bytes that make up one pacing window for a worker at `rate' bits/second.
+ * Always at least one datagram, so a rate below one datagram per window
+ * degrades to per-datagram pacing rather than a negative/zero window.
+ */
+static uint64_t
+iperf_fanout_window_target(int blksize, uint64_t rate)
+{
+    uint64_t target = (uint64_t) blksize * FANOUT_WINDOW_PKTS;
+    uint64_t by_time = rate * FANOUT_WINDOW_NS / (8 * SEC_TO_NS);
+
+    if (by_time < (uint64_t) blksize)
+        by_time = (uint64_t) blksize;
+    if (target > by_time)
+        target = by_time;
+    return target;
+}
+
 int
 iperf_send_mt(struct iperf_stream *sp)
 {
@@ -2196,9 +2339,98 @@ iperf_send_mt(struct iperf_stream *sp)
     register struct iperf_test *test = sp->test;
     struct iperf_time now;
     int throttle_check_per_message;
+
 #if defined(HAVE_CLOCK_NANOSLEEP) || defined(HAVE_NANOSLEEP)
     int throttle_check;
 #endif /* HAVE_CLOCK_NANOSLEEP, HAVE_NANOSLEEP */
+
+    /* UDP fan-out: exactly one datagram (or one GSO super-packet) per call,
+     * paced by a dedicated busy-wait loop.
+     *
+     * This worker owns its own share of the aggregate target rate
+     * (sp->fanout_rate, where 0 means "send as fast as possible"), so it
+     * must not consult green_light or the legacy interval-average throttle,
+     * which would cap a single worker at a fraction of its share.  Waiting is
+     * done by spinning on the calibrated TSC clock (no nanosleep, no syscall
+     * per datagram) so the offered load stays accurate at multi-Gbit rates.
+     * The spin is bounded by one pacing window and watches the stop flags that
+     * the master thread sets before cancelling, so the worker still exits
+     * promptly.
+     */
+    if (test->udp_fanout > 0) {
+        uint64_t rate = (uint64_t) sp->fanout_rate;
+
+        if (test->done || sp->done)
+            return 0;
+        if (test->settings->bytes != 0 && test->bytes_sent >= test->settings->bytes)
+            return 0;
+        if (test->settings->blocks != 0 && test->blocks_sent >= test->settings->blocks)
+            return 0;
+
+        /* rate == 0 is all-out.  A worker that has latched spin_unthrottled
+         * has measured that it cannot reach its requested share, so it also
+         * runs all-out rather than hard-capping below the target.
+         */
+        if (rate > 0 && !sp->spin_unthrottled) {
+            uint64_t now_ns;
+
+            if (sp->spin_next_ns == 0 || sp->spin_window_target == 0) {
+                /* Fallback arm in case iperf_init_test() did not run. */
+                iperf_spin_clock_init();
+                sp->spin_next_ns = iperf_spin_now_ns();
+                if (sp->spin_next_ns == 0)
+                    sp->spin_next_ns = 1;
+                sp->spin_window_target = iperf_fanout_window_target(test->settings->blksize, rate);
+                sp->spin_window_bytes = 0;
+                sp->spin_late = 0;
+            }
+
+            if (sp->spin_window_bytes >= sp->spin_window_target) {
+                now_ns = iperf_spin_now_ns();
+                if (now_ns == 0)
+                    now_ns = sp->spin_next_ns;	/* clock unavailable: do not stall */
+                if (now_ns < sp->spin_next_ns) {
+                    /* Ahead of schedule: busy-wait until the window is due. */
+                    while (now_ns < sp->spin_next_ns) {
+                        if (test->done || sp->done)
+                            return 0;
+                        now_ns = iperf_spin_now_ns();
+                    }
+                    sp->spin_late = 0;
+                } else if (now_ns - sp->spin_next_ns > FANOUT_LATE_NS) {
+                    /* A whole window behind: either this host cannot sustain
+                     * the requested share or the thread was descheduled for a
+                     * long time.  Latch all-out instead of hard-capping, so a
+                     * target above the hardware ceiling still produces the
+                     * maximum achievable load (and shows up as loss).
+                     */
+                    if (++sp->spin_late >= 2)
+                        sp->spin_unthrottled = 1;
+                    sp->spin_next_ns = now_ns;
+                } else {
+                    /* Small overshoot: keep the schedule and let the next
+                     * window absorb it, so the average rate stays on target.
+                     */
+                    sp->spin_late = 0;
+                }
+                sp->spin_next_ns += sp->spin_window_bytes * 8 * SEC_TO_NS / rate;
+                sp->spin_window_bytes = 0;
+            }
+        }
+
+        if ((r = sp->snd(sp)) < 0) {
+            if (r == NET_SOFTERROR)
+                return 0;
+            i_errno = IESTREAMWRITE;
+            return r;
+        }
+        test->bytes_sent += r;
+        if (!sp->pending_size)
+            ++test->blocks_sent;
+        if (rate > 0 && r > 0)
+            sp->spin_window_bytes += (uint64_t) r;
+        return 0;
+    }
 
     /* Can we do multisend mode? */
     if (test->settings->burst != 0)
@@ -2301,6 +2533,74 @@ iperf_init_test(struct iperf_test *test)
 	sp->result->start_time = sp->result->start_time_fixed = now;
     }
 
+    /* Arm the per-worker spin pacer for UDP fan-out.  Calibrate the TSC
+     * clock here (once, in the master thread, before the workers start) and
+     * never mix it with iperf_now_ns() values.
+     */
+    if (test->udp_fanout > 0) {
+        uint64_t start_ns;
+        int stream_index = 0;
+        int phase_override_ns = -1;
+
+        iperf_spin_clock_init();
+        start_ns = iperf_spin_now_ns();
+        if (start_ns == 0)
+            start_ns = 1;
+
+        /* Send-phase offset between workers ("desynchronisation").
+         *
+         * Every worker runs its own independent pacing schedule at the same
+         * period, so without an offset all workers release their window of
+         * datagrams at the same instant.  On a receiver with a single RSS
+         * queue that turns N steady streams into one N-times-larger periodic
+         * burst, which is exactly what a small RX descriptor ring is worst at
+         * absorbing.  Spreading the workers by one Nth of a pacing window
+         * keeps the aggregate rate but delivers it evenly.
+         *
+         * Default is one Nth of a pacing window.  IPERF_FANOUT_PHASE_NS
+         * overrides it in nanoseconds (0 = aligned, i.e. the old behaviour),
+         * so aligned vs. staggered can be compared with a single binary.
+         */
+        {
+            const char *e = getenv("IPERF_FANOUT_PHASE_NS");
+            if (e != NULL && *e != '\0') {
+                char *endp = NULL;
+                long v = strtol(e, &endp, 10);
+                if (endp != NULL && *endp == '\0' &&
+                    v >= 0 && v < 1000000000L)
+                    phase_override_ns = (int) v;
+            }
+        }
+
+        SLIST_FOREACH(sp, &test->streams, streams) {
+            sp->spin_state = 0;
+            sp->spin_next_ns = 0;
+            sp->spin_window_bytes = 0;
+            sp->spin_window_target = 0;
+            sp->spin_late = 0;
+            sp->spin_unthrottled = 0;
+            if (sp->fanout_rate > 0) {
+                uint64_t period_ns =
+                    (uint64_t) test->settings->blksize * 8 * SEC_TO_NS / (uint64_t) sp->fanout_rate;
+                uint64_t this_phase_ns;
+                sp->spin_state = 1;
+                sp->spin_next_ns = start_ns + (period_ns ? period_ns : 1);
+                sp->spin_window_target = iperf_fanout_window_target(test->settings->blksize,
+                                                                    (uint64_t) sp->fanout_rate);
+                if (phase_override_ns >= 0) {
+                    this_phase_ns = (uint64_t) phase_override_ns;
+                } else {
+                    uint64_t window_ns = sp->spin_window_target * 8 * SEC_TO_NS /
+                                         (uint64_t) sp->fanout_rate;
+                    uint64_t n = test->udp_fanout > 0 ? (uint64_t) test->udp_fanout : 1;
+                    this_phase_ns = (window_ns / n) * (uint64_t) stream_index;
+                }
+                sp->spin_next_ns += this_phase_ns;
+            }
+            ++stream_index;
+        }
+    }
+
     if (test->on_test_start)
         test->on_test_start(test);
 
@@ -2313,6 +2613,12 @@ iperf_create_send_timers(struct iperf_test * test)
 {
     // Note: No times for the multi-thread versions
     struct iperf_stream *sp;
+
+    /* UDP fan-out workers are paced by their own spin loop and poll the stop
+     * flags, so they never wait on green_light.
+     */
+    if (test->udp_fanout > 0)
+        return 0;
 
     SLIST_FOREACH(sp, &test->streams, streams) {
         sp->green_light = 1;
@@ -3444,6 +3750,7 @@ iperf_defaults(struct iperf_test *testp)
     testp->diskfile_name = (char*) 0;
     testp->affinity = -1;
     testp->server_affinity = -1;
+    testp->rx_affinity = -1;
     TAILQ_INIT(&testp->xbind_addrs);
 #if defined(HAVE_CPUSET_SETAFFINITY)
     CPU_ZERO(&testp->cpumask);
@@ -3590,6 +3897,8 @@ iperf_free_test(struct iperf_test *test)
 	free(test->bind_address);
     if (test->bind_dev)
 	free(test->bind_dev);
+    if (test->fanout_affinities)
+	free(test->fanout_affinities);
     if (!TAILQ_EMPTY(&test->xbind_addrs)) {
         struct xbind_entry *xbe;
 
@@ -3762,6 +4071,7 @@ iperf_reset_test(struct iperf_test *test)
     test->omit = OMIT;
     test->duration = DURATION;
     test->server_affinity = -1;
+    test->rx_affinity = -1;
 #if defined(HAVE_CPUSET_SETAFFINITY)
     CPU_ZERO(&test->cpumask);
 #endif /* HAVE_CPUSET_SETAFFINITY */
@@ -4957,7 +5267,7 @@ iperf_free_stream(struct iperf_stream *sp)
     struct iperf_interval_results *irp, *nirp;
 
     /* XXX: need to free interval list too! */
-    munmap(sp->buffer, sp->test->settings->blksize);
+    munmap(sp->buffer, sp->buffer_size);
     if (sp->buffer_fd >= 0) {
         close(sp->buffer_fd);
         sp->buffer_fd = -1;
@@ -5012,6 +5322,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
 
     memset(sp, 0, sizeof(struct iperf_stream));
 
+    sp->fanout_affinity = -1;
     sp->sender = sender;
     sp->test = test;
     sp->settings = test->settings;
@@ -5039,6 +5350,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         size = test->settings->gso_bf_size;
     if (test->protocol->id == Pudp && test->settings->gro && (size < test->settings->gro_bf_size))
         size = test->settings->gro_bf_size;
+    sp->buffer_size = size;
     if (sp->test->debug)
         printf("Buffer %d bytes\n", size);
     if (ftruncate(sp->buffer_fd, size) < 0) {
@@ -5057,6 +5369,17 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
 
     sp->snd = test->protocol->send;
     sp->rcv = test->protocol->recv;
+
+    /* Per-socket UDP offload state.  A fan-out run negotiates GSO/GRO on each
+     * data socket independently, so the stream that owns the socket - not the
+     * test - is the authoritative record of what was actually enabled. */
+    if (test->protocol->id == Pudp) {
+        sp->gso_ok = test->last_gso_ok;
+        sp->gso_dg_size_s = test->last_gso_dg_size;
+        sp->gso_bf_size_s = test->last_gso_bf_size;
+        sp->gro_ok = test->last_gro_ok;
+        sp->gro_bf_size_s = test->last_gro_bf_size;
+    }
 
     if (test->diskfile_name != (char*) 0) {
         sp->diskfile_fd = open(test->diskfile_name, sender ? O_RDONLY : (O_WRONLY|O_CREAT|O_TRUNC), S_IRUSR|S_IWUSR);
@@ -5090,7 +5413,7 @@ err_exit_close_diskfile:
         close(sp->diskfile_fd);
     }
 err_exit_munmap_buffer:
-    munmap(sp->buffer, sp->test->settings->blksize);
+    munmap(sp->buffer, sp->buffer_size);
 err_exit_close_buffer:
     close(sp->buffer_fd);
 err_exit_free_result:

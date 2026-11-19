@@ -67,4 +67,34 @@ uint64_t iperf_time_in_usecs(struct iperf_time *time);
  */
 double iperf_time_in_secs(struct iperf_time *time);
 
+/**
+ * Retrieves the current monotonic time as a single uint64_t nanosecond count.
+ *
+ * This has nanosecond (not microsecond) resolution and is intended for tight
+ * pacing loops that must not call into the (usec-truncating) iperf_time
+ * arithmetic helpers.  Returns 0 if the clock could not be read.
+ */
+uint64_t iperf_now_ns(void);
+
+/**
+ * Calibrates the optional low-overhead spin clock used by the UDP fan-out
+ * pacer.  Safe to call more than once and a no-op on platforms without an
+ * invariant TSC.
+ */
+void iperf_spin_clock_init(void);
+
+/**
+ * Retrieves a monotonic nanosecond timestamp intended for tight pacing loops.
+ *
+ * Uses the same epoch as whatever source it selected (RDTSC once calibrated,
+ * otherwise CLOCK_MONOTONIC).  Values are only comparable within a single
+ * process, and callers must not mix them with iperf_now_ns() results.
+ */
+uint64_t iperf_spin_now_ns(void);
+
+/**
+ * Reports whether the low-overhead (RDTSC) spin clock is in use.
+ */
+int iperf_spin_clock_is_tsc(void);
+
 #endif

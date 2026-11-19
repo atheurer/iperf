@@ -82,18 +82,30 @@ iperf_udp_recv(struct iperf_stream *sp)
     }
 #endif /* HAVE_MSG_TRUNC */
 
-    /* Configure loop parameters based on GRO availability */
-    if (sp->test->settings->gro) {
-	size = sp->test->settings->gro_bf_size;
+    /* Configure loop parameters based on per-socket GRO availability.
+     * Each data socket in a fan-out run negotiates GRO independently, so the
+     * decision must come from the stream, not from the global settings. */
+    if (sp->gro_ok && sp->gro_bf_size_s > 0 && sock_opt != MSG_TRUNC) {
+	size = sp->gro_bf_size_s;
 	r = Nread_gro(sp->socket, sp->buffer, size, Pudp, &dgram_sz);
-	/* Use negotiated block size for GRO segment stride to ensure correct parsing. */
-	dgram_sz = sp->settings->blksize;
+	if (!(r > 0 && dgram_sz > 0)) {
+	    /* No coalesced segment length available: fall back to the block
+	     * size as the per-datagram stride. */
+	    dgram_sz = sp->settings->blksize;
+	}
 	buf_sz = r;
     } else {
 	/* GRO disabled or unavailable - use normal UDP receive and single packet size */
 	r = Nrecv_no_select(sp->socket, sp->buffer, size, Pudp, sock_opt);
 	dgram_sz = sp->settings->blksize;
 	buf_sz = r;
+	if (sock_opt == MSG_TRUNC) {
+	    /* Only the fixed header prefix was read, so a coalesced segment
+	     * cannot be split per datagram here; parse the one datagram we
+	     * have.  r still carries the full datagram length for accounting. */
+	    dgram_sz = size;
+	    buf_sz = size;
+	}
     }
 
     /*
@@ -262,16 +274,18 @@ iperf_udp_send(struct iperf_stream *sp)
     char      *dgram_buf_end;
     const int min_pkt_size = sizeof(uint32_t) * 3; /* sec + usec + pcount (32-bit) */
 
-    /* Configure loop parameters based on GSO availability */
-    if (sp->test->settings->gso) {
-	dgram_sz = sp->test->settings->gso_dg_size;
-	buf_sz = sp->test->settings->gso_bf_size;
-	/* Validate GSO parameters */
+    /* Configure loop parameters based on per-socket GSO availability.
+     * In a fan-out run every data socket negotiates UDP_SEGMENT on its own,
+     * so the decision must come from the stream rather than the settings. */
+    if (sp->gso_ok && sp->gso_bf_size_s > 0) {
+	dgram_sz = sp->gso_dg_size_s;
+	buf_sz = sp->gso_bf_size_s;
+	/* Validate GSO parameters; disable GSO for this socket only. */
 	if (dgram_sz <= 0 || dgram_sz < min_pkt_size || dgram_sz > buf_sz) {
 	    if (sp->test->debug_level >= DEBUG_LEVEL_INFO)
 		printf("Invalid GSO dgram_sz %d for buf_sz %d, disabling GSO\n", dgram_sz, buf_sz);
 	    dgram_sz = buf_sz = size;
-	    sp->test->settings->gso = 0;  /* Disable GSO for safety */
+	    sp->gso_ok = 0;
 	}
     } else {
 	/* GSO disabled or unavailable - single packet */
@@ -330,16 +344,20 @@ iperf_udp_send(struct iperf_stream *sp)
 	printf("GSO: %d bytes remaining unprocessed\n", buf_sz);
     }
 
-    if (sp->test->settings->gso) {
-        size = sp->test->settings->gso_bf_size;
-        r = Nwrite_gso(sp->socket, sp->buffer, size, Pudp, sp->test->settings->gso_dg_size);
+    if (sp->gso_ok && sp->gso_bf_size_s > 0) {
+        size = sp->gso_bf_size_s;
+        r = Nwrite_gso(sp->socket, sp->buffer, size, Pudp, sp->gso_dg_size_s);
     } else {
         r = Nwrite(sp->socket, sp->buffer, size, Pudp);
     }
 
     if (r <= 0) {
-        --sp->packet_count;     /* Don't count messages that no data was sent from them.
-                                 * Allows "resending" a massage with the same numbering */
+        /* Don't count messages that no data was sent from them.
+         * Allows "resending" a message with the same numbering */
+        if (cnt > 0 && (uint32_t) cnt <= sp->packet_count)
+            sp->packet_count -= cnt;
+        else
+            sp->packet_count = 0;
         if (r < 0) {
             if (r == NET_SOFTERROR && sp->test->debug_level >= DEBUG_LEVEL_INFO)
                 printf("UDP send failed on NET_SOFTERROR. errno=%s\n", strerror(errno));
@@ -461,6 +479,13 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
     return rc;
 }
 
+/*
+ * GSO/GRO negotiation is per-socket.  Never clear the global settings on
+ * failure: in a fan-out run one socket may accept the option and another may
+ * not, and the global flag must keep describing what the user asked for.
+ * Results are published through test->last_* so the caller can copy them
+ * into the stream that owns socket s.
+ */
 #ifdef HAVE_UDP_SEGMENT
 int
 iperf_udp_gso(struct iperf_test *test, int s)
@@ -472,10 +497,15 @@ iperf_udp_gso(struct iperf_test *test, int s)
     if (rc) {
 	if (test->debug)
 	    iperf_printf(test, "No GSO (%d)\n", rc);
-        test->settings->gso = 0;
+	test->last_gso_ok = 0;
+	test->last_gso_dg_size = 0;
+	test->last_gso_bf_size = 0;
     } else {
 	if (test->debug)
 	    iperf_printf(test, "GSO (%d)\n", gso);
+	test->last_gso_ok = 1;
+	test->last_gso_dg_size = test->settings->gso_dg_size;
+	test->last_gso_bf_size = test->settings->gso_bf_size;
     }
 
     return rc;
@@ -485,7 +515,9 @@ int
 iperf_udp_gso(struct iperf_test *test, int s)
 {
     /* GSO not supported on this platform */
-    test->settings->gso = 0;
+    test->last_gso_ok = 0;
+    test->last_gso_dg_size = 0;
+    test->last_gso_bf_size = 0;
     return -1;
 }
 #endif
@@ -501,10 +533,13 @@ iperf_udp_gro(struct iperf_test *test, int s)
     if (rc) {
 	if (test->debug)
 	    iperf_printf(test, "No GRO (%d)\n", rc);
-        test->settings->gro = 0;
+	test->last_gro_ok = 0;
+	test->last_gro_bf_size = 0;
     } else {
 	if (test->debug)
 	    iperf_printf(test, "GRO\n");
+	test->last_gro_ok = 1;
+	test->last_gro_bf_size = test->settings->gro_bf_size;
     }
 
     return rc;
@@ -514,7 +549,8 @@ int
 iperf_udp_gro(struct iperf_test *test, int s)
 {
     /* GRO not supported on this platform */
-    test->settings->gro = 0;
+    test->last_gro_ok = 0;
+    test->last_gro_bf_size = 0;
     return -1;
 }
 #endif
@@ -688,11 +724,6 @@ iperf_udp_connect(struct iperf_test *test)
 	/* error */
 	return rc;
 
-    if (test->settings->gso)
-        iperf_udp_gso(test, s);
-    if (test->settings->gro)
-        iperf_udp_gro(test, s);
-
     /*
      * If the socket buffer was too small, but it was the default
      * size, then try explicitly setting it to something larger.
@@ -711,11 +742,32 @@ iperf_udp_connect(struct iperf_test *test)
 	}
     }
 
+    /*
+     * GSO/GRO are negotiated *after* the buffer has been enlarged: SO_SNDBUF
+     * caps the largest GSO payload the socket will accept, so enabling
+     * UDP_SEGMENT first (with the default buffer) can silently reject the
+     * batch size.  Results are recorded in test->last_* for the caller to
+     * copy into the stream that owns this socket.
+     */
+    test->last_gso_ok = 0;
+    test->last_gso_dg_size = 0;
+    test->last_gso_bf_size = 0;
+    test->last_gro_ok = 0;
+    test->last_gro_bf_size = 0;
+    if (test->settings->gso)
+        iperf_udp_gso(test, s);
+    if (test->settings->gro)
+        iperf_udp_gro(test, s);
+
 #if defined(HAVE_SO_MAX_PACING_RATE)
-    /* If socket pacing is available and not disabled, try it. */
+    /* If socket pacing is available and not disabled, try it.
+     * fqrate is the aggregate rate for the test; a fan-out run opens one
+     * socket per worker, so each socket may only be paced at its share. */
     if (test->settings->fqrate) {
 	/* Convert bits per second to bytes per second */
 	uint64_t fqrate = test->settings->fqrate / 8;
+	if (test->udp_fanout > 1)
+	    fqrate /= test->udp_fanout;
 	if (fqrate > 0) {
 	    if (test->debug) {
 		printf("Setting fair-queue socket pacing to %"PRIu64"\n", fqrate);

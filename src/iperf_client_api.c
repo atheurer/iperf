@@ -24,6 +24,10 @@
  * This code is distributed under a BSD style license, see the LICENSE
  * file for complete information.
  */
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -37,6 +41,7 @@
 #include <sys/uio.h>
 #include <arpa/inet.h>
 #include <signal.h>
+#include <sched.h>
 
 #include "iperf.h"
 #include "iperf_api.h"
@@ -97,6 +102,23 @@ iperf_client_worker_run(void *s) {
     pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 
+    /* UDP fan-out: pin this worker to its own CPU if one was requested.
+     * Only the workers are pinned; the main thread is left unpinned so it
+     * can still service the control connection.
+     */
+#if defined(HAVE_SCHED_SETAFFINITY)
+    if (test->udp_fanout > 0 && sp->fanout_affinity >= 0) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(sp->fanout_affinity, &cs);
+        if (sched_setaffinity(0, sizeof(cs), &cs) != 0) {
+            if (test->debug)
+                printf("fanout worker %d: sched_setaffinity(cpu %d) failed: %s\n",
+                       sp->socket, sp->fanout_affinity, strerror(errno));
+        }
+    }
+#endif /* HAVE_SCHED_SETAFFINITY */
+
     while (! (test->done) && ! (sp->done)) {
         if (sp->sender) {
             if (iperf_send_mt(sp) < 0) {
@@ -114,6 +136,35 @@ iperf_client_worker_run(void *s) {
   cleanup_and_fail:
     return NULL;
 }
+
+#if defined(HAVE_SCHED_SETAFFINITY)
+/* UDP fan-out: the TX queue a UDP socket is assigned to is latched from the
+ * CPU that performs its first transmit (sk_tx_queue_mapping, set in
+ * netdev_pick_tx()).  Fan-out sockets are created here on the (unpinned)
+ * main thread, and creating them already transmits UDP_CONNECT_MSG, so the
+ * queue would otherwise be chosen for whatever CPU happened to run this
+ * thread instead of the CPU that will drive the stream.  Pin this thread to
+ * the worker's CPU for the duration of the connect handshake so the mapping
+ * is latched on the intended CPU.  Failures are non-fatal; the stream then
+ * just keeps the default queue mapping.
+ */
+static void
+fanout_pin_for_connect(struct iperf_test *test, int cpu, cpu_set_t *saved, int *saved_valid)
+{
+    cpu_set_t cs;
+
+    *saved_valid = 0;
+    if (cpu < 0)
+        return;
+    if (sched_getaffinity(0, sizeof(*saved), saved) == 0)
+        *saved_valid = 1;
+    CPU_ZERO(&cs);
+    CPU_SET((unsigned int) cpu, &cs);
+    if (sched_setaffinity(0, sizeof(cs), &cs) != 0 && test->debug)
+        printf("fanout: sched_setaffinity(cpu %d) before connect failed: %s\n",
+               cpu, strerror(errno));
+}
+#endif /* HAVE_SCHED_SETAFFINITY */
 
 int
 iperf_create_streams(struct iperf_test *test, int sender)
@@ -139,7 +190,26 @@ iperf_create_streams(struct iperf_test *test, int sender)
             if (!sender && test->mode == BIDIRECTIONAL)
                 test->bind_port += test->num_streams;
         }
-        s = test->protocol->connect(test);
+        {
+            int pin_cpu = -1;
+#if defined(HAVE_SCHED_SETAFFINITY)
+            cpu_set_t saved_cs;
+            int saved_valid = 0;
+
+            if (test->udp_fanout > 0 && test->fanout_affinities)
+                pin_cpu = test->fanout_affinities[i];
+            fanout_pin_for_connect(test, pin_cpu, &saved_cs, &saved_valid);
+            if (test->debug && saved_valid)
+                printf("fanout: stream %d socket setup on cpu %d\n", i, pin_cpu);
+#endif /* HAVE_SCHED_SETAFFINITY */
+            s = test->protocol->connect(test);
+#if defined(HAVE_SCHED_SETAFFINITY)
+            if (saved_valid)
+                sched_setaffinity(0, sizeof(saved_cs), &saved_cs);
+#else
+            (void) pin_cpu;
+#endif /* HAVE_SCHED_SETAFFINITY */
+        }
         test->bind_port = orig_bind_port;
         if (s < 0)
             return -1;
@@ -187,6 +257,20 @@ iperf_create_streams(struct iperf_test *test, int sender)
         sp = iperf_new_stream(test, s, sender);
         if (!sp)
             return -1;
+
+        if (test->udp_fanout > 0) {
+            iperf_size_t per_worker;
+
+            /* settings->rate is the aggregate target for the whole test;
+             * give each worker an equal share and hand the rounding
+             * remainder to worker 0 so the sum matches the requested rate.
+             */
+            per_worker = test->settings->rate / (iperf_size_t) test->num_streams;
+            if (i == 0)
+                per_worker += test->settings->rate % (iperf_size_t) test->num_streams;
+            sp->fanout_rate = per_worker;
+            sp->fanout_affinity = test->fanout_affinities ? test->fanout_affinities[i] : -1;
+        }
 
         /* Perform the new stream callback */
         if (test->on_new_stream)

@@ -27,6 +27,8 @@
 
 
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "iperf_config.h"
 #include "iperf_time.h"
@@ -60,6 +62,16 @@ iperf_time_now_wallclock(struct iperf_time *now)
     return clock_gettime_helper(now, CLOCK_REALTIME);
 }
 
+uint64_t
+iperf_now_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
 #else
 
 #include <sys/time.h>
@@ -82,7 +94,147 @@ iperf_time_now(struct iperf_time *now)
     return iperf_time_now_wallclock(now);
 }
 
+uint64_t
+iperf_now_ns(void)
+{
+    struct timeval tv;
+
+    if (gettimeofday(&tv, NULL) != 0)
+        return 0;
+    return (uint64_t) tv.tv_sec * 1000000000ULL + (uint64_t) tv.tv_usec * 1000ULL;
+}
+
 #endif
+
+/*
+ * Low-overhead monotonic clock for pacing loops.
+ *
+ * clock_gettime(CLOCK_MONOTONIC) costs roughly 20-25ns per call through the
+ * vDSO, which is 4-5% of a CPU at ~900k datagrams per second.  On x86 with an
+ * invariant TSC we can instead read the TSC (a few cycles) and convert it to
+ * nanoseconds with a fixed-point multiplier that is calibrated once against
+ * CLOCK_MONOTONIC (or gettimeofday) at start-up.
+ *
+ * All spin-clock values share one epoch; they are only meaningful inside this
+ * process and must not be mixed with iperf_now_ns() values.
+ */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+
+#define IPERF_SPIN_TSC 1
+#define SPIN_FRAC_BITS 32
+#define SPIN_CALIBRATE_NS 2000000ULL	/* 2ms of busy calibration */
+
+static int	spin_tsc_ok;
+static uint64_t	spin_tsc_base;
+static uint64_t	spin_ns_base;
+static uint64_t	spin_mult;	/* ns = (tsc_delta * mult) >> 32 */
+
+static inline uint64_t
+spin_rdtsc(void)
+{
+    uint32_t lo, hi;
+
+    __asm__ __volatile__("rdtsc" : "=a" (lo), "=d" (hi));
+    return ((uint64_t) hi << 32) | (uint64_t) lo;
+}
+
+/* An invariant (constant_tsc + nonstop_tsc) TSC runs at a fixed rate
+ * regardless of P/C states, which is what makes it usable as a clock.
+ */
+static int
+spin_tsc_invariant(void)
+{
+    FILE *fp;
+    char line[512];
+    int constant = 0, nonstop = 0;
+
+    if ((fp = fopen("/proc/cpuinfo", "r")) == NULL)
+	return 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+	if (strncmp(line, "flags", 5) != 0)
+	    continue;
+	if (strstr(line, " constant_tsc") != NULL)
+	    constant = 1;
+	if (strstr(line, " nonstop_tsc") != NULL)
+	    nonstop = 1;
+	break;
+    }
+    fclose(fp);
+    return constant && nonstop;
+}
+
+void
+iperf_spin_clock_init(void)
+{
+    uint64_t t0, t1, n0, n1, dt, dn;
+    unsigned __int128 m;
+
+    if (spin_tsc_ok)
+	return;
+    if (!spin_tsc_invariant())
+	return;
+
+    /* Warm up the clock read path, then calibrate over a short interval. */
+    t0 = spin_rdtsc();
+    n0 = iperf_now_ns();
+    do {
+	t1 = spin_rdtsc();
+	n1 = iperf_now_ns();
+    } while (n1 - n0 < SPIN_CALIBRATE_NS);
+
+    dt = t1 - t0;
+    dn = n1 - n0;
+    if (dt == 0 || dn == 0)
+	return;
+
+    m = ((unsigned __int128) dn << SPIN_FRAC_BITS) / dt;
+    if (m < 1 || m > (unsigned __int128) UINT64_MAX)
+	return;
+
+    spin_mult = (uint64_t) m;
+    spin_tsc_base = t1;
+    spin_ns_base = n1;
+    spin_tsc_ok = 1;
+}
+
+uint64_t
+iperf_spin_now_ns(void)
+{
+    uint64_t tsc;
+
+    if (!spin_tsc_ok)
+	return iperf_now_ns();
+    tsc = spin_rdtsc();
+    return spin_ns_base +
+	(uint64_t) (((unsigned __int128) (tsc - spin_tsc_base) * spin_mult) >> SPIN_FRAC_BITS);
+}
+
+int
+iperf_spin_clock_is_tsc(void)
+{
+    return spin_tsc_ok;
+}
+
+#else /* !(x86_64 with gcc/clang) */
+
+void
+iperf_spin_clock_init(void)
+{
+}
+
+uint64_t
+iperf_spin_now_ns(void)
+{
+    return iperf_now_ns();
+}
+
+int
+iperf_spin_clock_is_tsc(void)
+{
+    return 0;
+}
+
+#endif /* x86_64 */
 
 /* iperf_time_add_usecs
  *

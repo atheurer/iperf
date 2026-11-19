@@ -257,6 +257,22 @@ struct iperf_stream
     int       (*rcv2) (struct iperf_stream * stream);
     int       (*snd2) (struct iperf_stream * stream);
 
+    /* UDP fan-out / per-worker state (client side sends, server side receives) */
+    iperf_size_t fanout_rate;	/* this worker's share of the aggregate target rate */
+    int       fanout_affinity;	/* cpu for this worker, or -1 */
+    int       gso_ok;		/* this socket actually accepted UDP_SEGMENT */
+    int       gro_ok;		/* this socket actually accepted UDP_GRO */
+    int       gso_dg_size_s;	/* per-socket negotiated GSO datagram size */
+    int       gso_bf_size_s;	/* per-socket negotiated GSO batch size */
+    int       gro_bf_size_s;	/* per-socket negotiated GRO buffer size */
+    int       buffer_size;	/* size of the mmapped send buffer */
+    uint64_t  spin_next_ns;	/* pacer: absolute time of next scheduled packet */
+    int       spin_state;		/* pacer: whether spin pacing is active for this worker */
+    uint64_t  spin_window_bytes;	/* pacer: bytes sent in the current pacing window */
+    uint64_t  spin_window_target;	/* pacer: bytes that make up one pacing window */
+    int       spin_late;		/* pacer: consecutive windows we could not keep up */
+    int       spin_unthrottled;	/* pacer: latched all-out, target above ceiling */
+
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;
 
@@ -323,6 +339,7 @@ struct iperf_test
     int       max_server_duration;               /* maximum possible duration of test as enforced by the server (--max-server-duration flag) */
     char     *diskfile_name;			/* -F option */
     int       affinity, server_affinity;	/* -A option */
+    int       rx_affinity;			/* --rx-affinity: CPU for the single RX fan-in thread */
 #if defined(HAVE_CPUSET_SETAFFINITY)
     cpuset_t cpumask;
 #endif /* HAVE_CPUSET_SETAFFINITY */
@@ -389,6 +406,8 @@ struct iperf_test
     Timer     *omit_timer;
     Timer     *timer;
     int        done;
+    pthread_t  rx_thr;				/* single receiver thread (UDP fan-in) */
+    int        rx_thr_created;			/* rx_thr is live */
     Timer     *stats_timer;
     Timer     *reporter_timer;
 
@@ -396,6 +415,16 @@ struct iperf_test
     double remote_cpu_util[3];                     /* cpu utilization for the remote host/client - total, user, system */
 
     int       num_streams;                      /* total streams in the test (-P) */
+
+    /* UDP fan-out: N client sender workers -> one server process/control conn */
+    int       udp_fanout;			/* --udp-fanout N, 0 = disabled */
+    int       fanout_affinity_count;		/* number of cpus given to --fanout-affinity */
+    int      *fanout_affinities;		/* per-worker cpu list (index into list) */
+    int       last_gso_ok;			/* result of setsockopt on the most recent socket */
+    int       last_gro_ok;
+    int       last_gso_dg_size;
+    int       last_gso_bf_size;
+    int       last_gro_bf_size;
 
     atomic_iperf_size_t bytes_sent;
     atomic_iperf_size_t blocks_sent;

@@ -46,6 +46,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <poll.h>
 
 #include "iperf.h"
 #include "iperf_api.h"
@@ -107,6 +108,123 @@ iperf_server_worker_run(void *s) {
 
   cleanup_and_fail:
     return NULL;
+}
+
+/*
+ * Single receiver thread for UDP fan-in.
+ *
+ * When N client streams target one server process, the stock server spawns one
+ * worker thread per stream.  At high packet rates that means N threads all
+ * contending on the same socket lock / single RX queue, which burns CPU and
+ * loses packets.  Instead, one thread polls every connected data socket and
+ * dispatches each ready descriptor to that stream's own receive path, which
+ * keeps per-stream accounting (packet counts, out-of-order, loss) by src port.
+ */
+static void *
+iperf_server_rx_fanout_run(void *arg)
+{
+    struct iperf_test *test = (struct iperf_test *) arg;
+    struct iperf_stream *sp;
+    struct pollfd pfd[MAX_STREAMS];
+    struct iperf_stream *spv[MAX_STREAMS];
+    int n, i;
+
+    /* Blocking signal to make sure that signal will be handled by main thread */
+    sigset_t set;
+    sigemptyset(&set);
+#ifdef SIGTERM
+    sigaddset(&set, SIGTERM);
+#endif
+#ifdef SIGHUP
+    sigaddset(&set, SIGHUP);
+#endif
+#ifdef SIGINT
+    sigaddset(&set, SIGINT);
+#endif
+    if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) {
+        i_errno = IEPTHREADSIGMASK;
+        return NULL;
+    }
+
+    /* Allow this thread to be cancelled even if it's in poll() */
+    pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+
+    /* Pin the single receiver thread (e.g. onto the same CPU as the NIC IRQ). */
+    if (test->rx_affinity != -1 && iperf_setaffinity(test, test->rx_affinity) == 0) {
+        if (test->debug) {
+            printf("RX fan-in thread pinned to CPU %d\n", test->rx_affinity);
+            fflush(stdout);
+        }
+    }
+
+    while (!test->done) {
+        n = 0;
+        SLIST_FOREACH(sp, &test->streams, streams) {
+            if (sp->sender || sp->socket < 0)
+                continue;
+            if (n >= MAX_STREAMS)
+                break;
+            pfd[n].fd = sp->socket;
+            pfd[n].events = POLLIN;
+            pfd[n].revents = 0;
+            spv[n] = sp;
+            n++;
+        }
+
+        if (n == 0) {
+            /* Streams not set up yet (or all closed); idle briefly. */
+            usleep(10000);
+            continue;
+        }
+
+        int nready = poll(pfd, (nfds_t) n, 100);
+        if (nready <= 0)
+            continue;		/* timeout or EINTR: re-check test->done */
+
+        for (i = 0; i < n; i++) {
+            if (pfd[i].revents == 0)
+                continue;
+            /* Socket was closed underneath us: nothing to read. */
+            if (pfd[i].revents & POLLNVAL)
+                continue;
+            if (iperf_recv_mt(spv[i]) < 0)
+                return NULL;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Stop the single receiver thread (if any) before its data sockets are closed
+ * or freed by the main thread.  Safe to call when no thread was created.
+ */
+static void
+stop_server_rx_thread(struct iperf_test *test)
+{
+    int i_errno_save = i_errno;
+    int rc;
+
+    if (test->rx_thr_created != 1)
+        return;
+
+    rc = pthread_cancel(test->rx_thr);
+    if (rc != 0 && rc != ESRCH && rc != EINVAL) {
+        i_errno = IEPTHREADCANCEL;
+        errno = rc;
+        iperf_err(test, "stop_server_rx_thread in pthread_cancel - %s", iperf_strerror(i_errno));
+    }
+    rc = pthread_join(test->rx_thr, NULL);
+    if (rc != 0 && rc != ESRCH && rc != EINVAL) {
+        i_errno = IEPTHREADJOIN;
+        errno = rc;
+        iperf_err(test, "stop_server_rx_thread in pthread_join - %s", iperf_strerror(i_errno));
+    }
+    if (test->debug_level >= DEBUG_LEVEL_INFO)
+        iperf_printf(test, "Single RX thread stopped\n");
+
+    test->rx_thr_created = 0;
+    i_errno = i_errno_save;
 }
 
 int
@@ -267,6 +385,8 @@ iperf_handle_message_server(struct iperf_test *test)
             break;
         case TEST_END:
             test->done = 1;
+            /* Receiver thread owns the data sockets: stop it before closing them. */
+            stop_server_rx_thread(test);
             cpu_util(test->cpu_util);
             test->stats_callback(test);
             SLIST_FOREACH(sp, &test->streams, streams) {
@@ -299,6 +419,8 @@ iperf_handle_message_server(struct iperf_test *test)
 
             // XXX: Remove this line below!
 	    iperf_err(test, "the client has terminated");
+            /* Receiver thread owns the data sockets: stop it before closing them. */
+            stop_server_rx_thread(test);
             SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
@@ -334,6 +456,8 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
             Nwrite(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp);
         };
     }
+    /* Stop the shared receiver thread before the per-stream threads/sockets. */
+    stop_server_rx_thread(test);
     /* Cancel and join per-stream worker threads BEFORE freeing any stream,
      * mirroring cleanup_server(), so no live worker dereferences a freed sp. */
     SLIST_FOREACH(sp, &test->streams, streams) {
@@ -485,6 +609,7 @@ cleanup_server(struct iperf_test *test)
 
     /* Cancel outstanding threads */
     int i_errno_save = i_errno;
+    stop_server_rx_thread(test);
     SLIST_FOREACH(sp, &test->streams, streams) {
         int rc;
         sp->done = 1;
@@ -967,7 +1092,30 @@ iperf_run_server(struct iperf_test *test)
                         cleanup_server(test);
                     };
 
+                    /* For a multi-stream UDP receive test, run one poll()-based
+                     * receiver thread that owns all data sockets, instead of one
+                     * worker thread per stream.  Sender streams keep their own
+                     * threads (bidirectional / reverse cases). */
+                    int single_rx_thread =
+                        (test->protocol->id == Pudp && test->mode != SENDER &&
+                         streams_to_rec > 1);
+
+                    if (single_rx_thread) {
+                        if (pthread_create(&test->rx_thr, &attr, &iperf_server_rx_fanout_run, test) != 0) {
+                            i_errno = IEPTHREADCREATE;
+                            pthread_attr_destroy(&attr);
+                            cleanup_server(test);
+                            return -1;
+                        }
+                        test->rx_thr_created = 1;
+                        if (test->debug_level >= DEBUG_LEVEL_INFO) {
+                            iperf_printf(test, "Single RX thread created for %d streams\n", streams_to_rec);
+                        }
+                    }
+
                     SLIST_FOREACH(sp, &test->streams, streams) {
+                        if (single_rx_thread && !sp->sender)
+                            continue;
                         if (pthread_create(&(sp->thr), &attr, &iperf_server_worker_run, sp) != 0) {
                             i_errno = IEPTHREADCREATE;
                             cleanup_server(test);
