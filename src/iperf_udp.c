@@ -269,6 +269,7 @@ iperf_udp_send(struct iperf_stream *sp)
     struct iperf_time before;
     int       dgram_sz;
     int       buf_sz;
+    int       gso_sz = 0;
     int       cnt = 0;
     char      *dgram_buf;
     char      *dgram_buf_end;
@@ -280,6 +281,11 @@ iperf_udp_send(struct iperf_stream *sp)
     if (sp->gso_ok && sp->gso_bf_size_s > 0) {
 	dgram_sz = sp->gso_dg_size_s;
 	buf_sz = sp->gso_bf_size_s;
+	/* The pacer may ask for a partial batch (n segments) instead of the
+	 * full buffer, which is what makes low-rate pacing accurate. */
+	if (sp->tx_segs > 0 && sp->tx_segs * dgram_sz <= buf_sz)
+	    buf_sz = sp->tx_segs * dgram_sz;
+	gso_sz = buf_sz;
 	/* Validate GSO parameters; disable GSO for this socket only. */
 	if (dgram_sz <= 0 || dgram_sz < min_pkt_size || dgram_sz > buf_sz) {
 	    if (sp->test->debug_level >= DEBUG_LEVEL_INFO)
@@ -345,7 +351,10 @@ iperf_udp_send(struct iperf_stream *sp)
     }
 
     if (sp->gso_ok && sp->gso_bf_size_s > 0) {
-        size = sp->gso_bf_size_s;
+        /* Use the batch the pacer asked for (gso_sz), not always the full
+         * buffer; otherwise a partial-batch request still emits every
+         * segment and the paced rate is N times too high. */
+        size = gso_sz > 0 ? gso_sz : sp->gso_bf_size_s;
         r = Nwrite_gso(sp->socket, sp->buffer, size, Pudp, sp->gso_dg_size_s);
     } else {
         r = Nwrite(sp->socket, sp->buffer, size, Pudp);

@@ -271,6 +271,9 @@ struct iperf_stream
     uint64_t  spin_window_bytes;	/* pacer: bytes sent in the current pacing window */
     uint64_t  spin_window_target;	/* pacer: bytes that make up one pacing window */
     int       spin_late;		/* pacer: windows that overran and had to be resynced */
+    uint64_t  pace_next_ns;	/* GSO pacer: absolute time the next segment is due */
+    uint64_t  pace_ns_per_seg;	/* GSO pacer: ns between segments at the target rate */
+    int       tx_segs;		/* GSO pacer: segments the next submission must carry */
 
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;

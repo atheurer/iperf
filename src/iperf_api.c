@@ -2373,7 +2373,60 @@ iperf_send_mt(struct iperf_stream *sp)
          * achievable rate.  It must never latch to unthrottled, because that
          * turns a transient hiccup into a permanent overshoot.
          */
-        if (rate > 0) {
+        if (rate > 0 && sp->gso_ok && sp->gso_dg_size_s > 0) {
+            /* GSO pacer: segment-granular pacing.
+             *
+             * A UDP_SEGMENT super-packet costs one syscall whatever the
+             * segment count, so the accurate way to pace is to track when
+             * the NEXT segment is due and submit exactly as many segments
+             * as have come due, capped at one full buffer.  The average
+             * rate is then rate +/- one segment per burst, with no
+             * quantisation to the buffer size (per-window pacing cannot
+             * pace below one window's worth of segments, which is far too
+             * coarse at low rates).
+             */
+            int max_segs = sp->gso_bf_size_s / sp->gso_dg_size_s;
+            uint64_t gso_now_ns;
+            uint64_t due;
+
+            if (max_segs < 1)
+                max_segs = 1;
+            if (sp->pace_ns_per_seg == 0) {
+                iperf_spin_clock_init();
+                sp->pace_ns_per_seg = (uint64_t) sp->gso_dg_size_s * 8 * SEC_TO_NS / rate;
+                if (sp->pace_ns_per_seg == 0)
+                    sp->pace_ns_per_seg = 1;
+                sp->pace_next_ns = iperf_spin_now_ns();
+                if (sp->pace_next_ns == 0)
+                    sp->pace_next_ns = 1;
+                sp->spin_late = 0;
+            }
+
+            gso_now_ns = iperf_spin_now_ns();
+            if (gso_now_ns == 0)
+                gso_now_ns = sp->pace_next_ns;
+            if (gso_now_ns < sp->pace_next_ns) {
+                while (gso_now_ns < sp->pace_next_ns) {
+                    if (test->done || sp->done)
+                        return 0;
+                    gso_now_ns = iperf_spin_now_ns();
+                }
+            } else if (gso_now_ns - sp->pace_next_ns > FANOUT_LATE_NS) {
+                /* Far behind: keep a bounded debt instead of dropping it.
+                 * Discarding the whole debt makes every deschedule a
+                 * permanent under-run of the requested rate; keeping
+                 * FANOUT_LATE_NS worth of it lets the pacer catch up with
+                 * full batches for a short burst (bounded by the cap below)
+                 * and then hold the average rate again. */
+                ++sp->spin_late;
+                sp->pace_next_ns = gso_now_ns - FANOUT_LATE_NS;
+            }
+            due = (gso_now_ns - sp->pace_next_ns) / sp->pace_ns_per_seg + 1;
+            if (due > (uint64_t) max_segs)
+                due = (uint64_t) max_segs;
+            sp->tx_segs = (int) due;
+            sp->pace_next_ns += due * sp->pace_ns_per_seg;
+        } else if (rate > 0) {
             uint64_t now_ns;
 
             if (sp->spin_next_ns == 0 || sp->spin_window_target == 0) {
@@ -2429,9 +2482,10 @@ iperf_send_mt(struct iperf_stream *sp)
             return r;
         }
         test->bytes_sent += r;
+        sp->tx_segs = 0;
         if (!sp->pending_size)
             ++test->blocks_sent;
-        if (rate > 0 && r > 0)
+        if (rate > 0 && r > 0 && !(sp->gso_ok && sp->gso_dg_size_s > 0))
             sp->spin_window_bytes += (uint64_t) r;
         return 0;
     }
@@ -2582,6 +2636,9 @@ iperf_init_test(struct iperf_test *test)
             sp->spin_window_bytes = 0;
             sp->spin_window_target = 0;
             sp->spin_late = 0;
+            sp->pace_next_ns = 0;
+            sp->pace_ns_per_seg = 0;
+            sp->tx_segs = 0;
             if (sp->fanout_rate > 0) {
                 uint64_t period_ns =
                     (uint64_t) test->settings->blksize * 8 * SEC_TO_NS / (uint64_t) sp->fanout_rate;
