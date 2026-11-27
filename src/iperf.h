@@ -274,6 +274,10 @@ struct iperf_stream
     uint64_t  pace_next_ns;	/* GSO pacer: absolute time the next segment is due */
     uint64_t  pace_ns_per_seg;	/* GSO pacer: ns between segments at the target rate */
     int       tx_segs;		/* GSO pacer: segments the next submission must carry */
+    uint64_t  pace_start_ns;	/* pacer: when pacing was armed */
+    uint64_t  pace_deficit_ns;	/* pacer: schedule time given back (unmet demand) */
+    uint64_t  pace_start_bytes;	/* pacer: stream bytes when pacing was armed */
+    int       pace_warned;	/* pacer: already warned that the rate is unreachable */
 
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;

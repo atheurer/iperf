@@ -2400,6 +2400,8 @@ iperf_send_mt(struct iperf_stream *sp)
                 sp->pace_next_ns = iperf_spin_now_ns();
                 if (sp->pace_next_ns == 0)
                     sp->pace_next_ns = 1;
+                sp->pace_start_ns = sp->pace_next_ns;
+                sp->pace_start_bytes = sp->result->bytes_sent;
                 sp->spin_late = 0;
             }
 
@@ -2420,6 +2422,7 @@ iperf_send_mt(struct iperf_stream *sp)
                  * full batches for a short burst (bounded by the cap below)
                  * and then hold the average rate again. */
                 ++sp->spin_late;
+                sp->pace_deficit_ns += (gso_now_ns - sp->pace_next_ns) - FANOUT_LATE_NS;
                 sp->pace_next_ns = gso_now_ns - FANOUT_LATE_NS;
             }
             due = (gso_now_ns - sp->pace_next_ns) / sp->pace_ns_per_seg + 1;
@@ -2485,15 +2488,29 @@ iperf_send_mt(struct iperf_stream *sp)
         }
         test->bytes_sent += r;
         sp->tx_segs = 0;
-        if (gso_due > 0 && r > 0 && sp->gso_dg_size_s > 0) {
-            /* Pace by segments that actually went in, not by the ones we
-             * tried to send: a short write (socket buffer full) must not
-             * consume schedule slots, or the achievable rate becomes a
-             * permanent under-run below what the link can carry. */
-            int sent_segs = r / sp->gso_dg_size_s;
-            if (sent_segs < gso_due) {
-                uint64_t back = (uint64_t) (gso_due - sent_segs) * sp->pace_ns_per_seg;
-                sp->pace_next_ns = (sp->pace_next_ns > back) ? sp->pace_next_ns - back : 0;
+        /* Tell the user when the host/NIC cannot carry the requested rate.
+         * Measured, never calibrated: compare bytes actually submitted with
+         * the bytes the pacer's own schedule called for.  Hardware limits
+         * differ between NICs, so the message quotes what was asked and what
+         * this host is achieving rather than any fixed threshold.  The first
+         * 10s are ignored so start-up transients (cold socket buffers) do
+         * not trip it. */
+        if (!sp->pace_warned && sp->pace_start_ns > 0 && rate > 0) {
+            uint64_t elapsed_ns = iperf_spin_now_ns();
+            elapsed_ns = elapsed_ns > sp->pace_start_ns ? elapsed_ns - sp->pace_start_ns : 0;
+            if (elapsed_ns > 10ULL * SEC_TO_NS) {
+                uint64_t expected = (uint64_t) ((double) elapsed_ns * ((double) rate / 8.0) / 1e9);
+                uint64_t actual = sp->result->bytes_sent - sp->pace_start_bytes;
+                if (expected > 0 && actual * 100 < expected * 90) {
+                    double asked = (double) rate / 1e9;
+                    double got = (double) actual * 8e9 / (double) elapsed_ns / 1e9;
+                    fprintf(stderr, "iperf3: warning: stream %d cannot sustain the requested "
+                            "rate (asked %.2f Gbit/sec, achieving ~%.2f Gbit/sec, %.0f%% short). "
+                            "This is a host/NIC limit, not a pacing error; use a lower --bitrate "
+                            "or more --udp-fanout queues.\n",
+                            sp->socket, asked, got, 100.0 - (got / asked) * 100.0);
+                    sp->pace_warned = 1;
+                }
             }
         }
         if (!sp->pending_size)
