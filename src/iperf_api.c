@@ -2359,6 +2359,7 @@ iperf_send_mt(struct iperf_stream *sp)
      */
     if (test->udp_fanout > 0) {
         uint64_t rate = (uint64_t) sp->fanout_rate;
+        int gso_due = 0;
 
         if (test->done || sp->done)
             return 0;
@@ -2425,6 +2426,7 @@ iperf_send_mt(struct iperf_stream *sp)
             if (due > (uint64_t) max_segs)
                 due = (uint64_t) max_segs;
             sp->tx_segs = (int) due;
+            gso_due = (int) due;
             sp->pace_next_ns += due * sp->pace_ns_per_seg;
         } else if (rate > 0) {
             uint64_t now_ns;
@@ -2483,6 +2485,17 @@ iperf_send_mt(struct iperf_stream *sp)
         }
         test->bytes_sent += r;
         sp->tx_segs = 0;
+        if (gso_due > 0 && r > 0 && sp->gso_dg_size_s > 0) {
+            /* Pace by segments that actually went in, not by the ones we
+             * tried to send: a short write (socket buffer full) must not
+             * consume schedule slots, or the achievable rate becomes a
+             * permanent under-run below what the link can carry. */
+            int sent_segs = r / sp->gso_dg_size_s;
+            if (sent_segs < gso_due) {
+                uint64_t back = (uint64_t) (gso_due - sent_segs) * sp->pace_ns_per_seg;
+                sp->pace_next_ns = (sp->pace_next_ns > back) ? sp->pace_next_ns - back : 0;
+            }
+        }
         if (!sp->pending_size)
             ++test->blocks_sent;
         if (rate > 0 && r > 0 && !(sp->gso_ok && sp->gso_dg_size_s > 0))
