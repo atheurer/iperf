@@ -278,6 +278,8 @@ struct iperf_stream
     uint64_t  pace_deficit_ns;	/* pacer: schedule time given back (unmet demand) */
     uint64_t  pace_start_bytes;	/* pacer: stream bytes when pacing was armed */
     int       pace_warned;	/* pacer: already warned that the rate is unreachable */
+    uint64_t  tx_submissions;	/* TX submissions attempted (syscalls that carried data) */
+    uint64_t  tx_full_events;	/* TX submissions refused because the send path was full */
 
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;

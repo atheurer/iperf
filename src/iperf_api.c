@@ -2521,10 +2521,12 @@ iperf_send_mt(struct iperf_stream *sp)
                     double asked = (double) rate / 1e9;
                     double got = (double) actual * 8e9 / (double) elapsed_ns / 1e9;
                     fprintf(stderr, "iperf3: warning: stream %d cannot sustain the requested "
-                            "rate (asked %.2f Gbit/sec, achieving ~%.2f Gbit/sec, %.0f%% short). "
+                            "rate (asked %.2f Gbit/sec, achieving ~%.2f Gbit/sec, %.0f%% short; "
+                            "%" PRIu64 " socket-buffer-full events in %" PRIu64 " submissions). "
                             "This is a host/NIC limit, not a pacing error; use a lower --bitrate "
                             "or more --udp-fanout queues.\n",
-                            sp->socket, asked, got, 100.0 - (got / asked) * 100.0);
+                            sp->socket, asked, got, 100.0 - (got / asked) * 100.0,
+                            sp->tx_full_events, sp->tx_submissions);
                     sp->pace_warned = 1;
                 }
             }

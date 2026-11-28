@@ -360,6 +360,15 @@ iperf_udp_send(struct iperf_stream *sp)
         r = Nwrite(sp->socket, sp->buffer, size, Pudp);
     }
 
+    /* NIC-independent TX back-pressure accounting: a submission the kernel
+     * refuses (ENOBUFS/EAGAIN) means the send path - socket buffer, qdisc or
+     * driver ring - could not take the data.  Reported at the end of the run
+     * and in the pacer's "cannot sustain" warning; deliberately says nothing
+     * about which layer or which driver, so it is meaningful on any NIC. */
+    ++sp->tx_submissions;
+    if (r == NET_SOFTERROR)
+        ++sp->tx_full_events;
+
     if (r <= 0) {
         /* Don't count messages that no data was sent from them.
          * Allows "resending" a message with the same numbering */
