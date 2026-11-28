@@ -2426,6 +2426,22 @@ iperf_send_mt(struct iperf_stream *sp)
                 sp->pace_next_ns = gso_now_ns - FANOUT_LATE_NS;
             }
             due = (gso_now_ns - sp->pace_next_ns) / sp->pace_ns_per_seg + 1;
+            /* Fill the batch at high rates.  Submitting as soon as the first
+             * segment falls due leaves the batch mostly empty (measured: 23
+             * of 63 segments at 60 Gbit/s), which pays a syscall, an skb,
+             * a qdisc pass and a completion for every few datagrams.  Aim
+             * for one submission per pacing window instead, which is still
+             * 200us at worst and so cannot affect rate accuracy, while low
+             * rates keep a floor of one segment. */
+            {
+                uint64_t floor_segs = FANOUT_WINDOW_NS / sp->pace_ns_per_seg;
+                if (floor_segs < 1)
+                    floor_segs = 1;
+                if (floor_segs > (uint64_t) max_segs)
+                    floor_segs = (uint64_t) max_segs;
+                if (due < floor_segs)
+                    due = floor_segs;
+            }
             if (due > (uint64_t) max_segs)
                 due = (uint64_t) max_segs;
             sp->tx_segs = (int) due;
