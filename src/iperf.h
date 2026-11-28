@@ -280,6 +280,7 @@ struct iperf_stream
     int       pace_warned;	/* pacer: already warned that the rate is unreachable */
     uint64_t  tx_submissions;	/* TX submissions attempted (syscalls that carried data) */
     uint64_t  tx_full_events;	/* TX submissions refused because the send path was full */
+    uint64_t  tx_short_bytes;	/* bytes a partially accepted submission could not carry */
 
 //    struct iperf_stream *next;
     SLIST_ENTRY(iperf_stream) streams;

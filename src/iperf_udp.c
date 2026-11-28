@@ -368,6 +368,18 @@ iperf_udp_send(struct iperf_stream *sp)
     ++sp->tx_submissions;
     if (r == NET_SOFTERROR)
         ++sp->tx_full_events;
+    /* A partially accepted submission (GSO batch) means the send path took
+     * only a prefix of what was offered.  Account for the refused bytes and
+     * keep packet_count honest: it was incremented once per datagram in the
+     * batch, so drop the datagrams that were not accepted. */
+    if (r > 0 && r < size) {
+        sp->tx_short_bytes += (uint64_t) (size - r);
+        if (sp->gso_ok && sp->gso_dg_size_s > 0) {
+            int accepted = r / sp->gso_dg_size_s;
+            if (accepted < cnt)
+                sp->packet_count -= (uint32_t) (cnt - accepted);
+        }
+    }
 
     if (r <= 0) {
         /* Don't count messages that no data was sent from them.
