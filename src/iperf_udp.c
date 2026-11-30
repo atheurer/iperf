@@ -784,6 +784,12 @@ iperf_udp_connect(struct iperf_test *test)
     test->last_gso_bf_size = 0;
     test->last_gro_ok = 0;
     test->last_gro_bf_size = 0;
+    /*
+     * Negotiate both here: the connected side is a sender in forward and
+     * bidir runs, but a *receiver* in --reverse (the client dials the server
+     * for the sockets it will receive on).  Which of the two is meaningful
+     * for a given socket is decided by the stream's role, not by this call.
+     */
     if (test->settings->gso)
         iperf_udp_gso(test, s);
     if (test->settings->gro)
