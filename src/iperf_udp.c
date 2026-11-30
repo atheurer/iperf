@@ -368,6 +368,18 @@ iperf_udp_send(struct iperf_stream *sp)
     ++sp->tx_submissions;
     if (r == NET_SOFTERROR)
         ++sp->tx_full_events;
+    /* A partially accepted submission (GSO batch) means the send path took
+     * only a prefix of what was offered.  Account for the refused bytes and
+     * keep packet_count honest: it was incremented once per datagram in the
+     * batch, so drop the datagrams that were not accepted. */
+    if (r > 0 && r < size) {
+        sp->tx_short_bytes += (uint64_t) (size - r);
+        if (sp->gso_ok && sp->gso_dg_size_s > 0) {
+            int accepted = r / sp->gso_dg_size_s;
+            if (accepted < cnt)
+                sp->packet_count -= (uint32_t) (cnt - accepted);
+        }
+    }
 
     if (r <= 0) {
         /* Don't count messages that no data was sent from them.
@@ -772,6 +784,12 @@ iperf_udp_connect(struct iperf_test *test)
     test->last_gso_bf_size = 0;
     test->last_gro_ok = 0;
     test->last_gro_bf_size = 0;
+    /*
+     * Negotiate both here: the connected side is a sender in forward and
+     * bidir runs, but a *receiver* in --reverse (the client dials the server
+     * for the sockets it will receive on).  Which of the two is meaningful
+     * for a given socket is decided by the stream's role, not by this call.
+     */
     if (test->settings->gso)
         iperf_udp_gso(test, s);
     if (test->settings->gro)
